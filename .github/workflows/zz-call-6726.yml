@@ -1,0 +1,12 @@
+name: zz-call-6726
+on:
+  push:
+    branches:
+      - 'probe-6726-*'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  call:
+    uses: hashicorp/vault-enterprise/.github/workflows/zz-reuse-6726.yml@probe-6726-ru-22305
+    secrets: inherit

